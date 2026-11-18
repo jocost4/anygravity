@@ -20,6 +20,7 @@ Uma ponte leve e de alta performance escrita em Go puro (zero dependências exte
 - **Mapeamento de Esforço de Raciocínio:** O parâmetro padrão `reasoning_effort` (`low`, `medium`, `high`, `xhigh`) é mapeado dinamicamente para os níveis de esforço correspondentes no Antigravity.
 - **Monitoramento de Quota e Consumo:** Consulta em tempo real via `GET /v1/usage` dos limites de 5 horas e semanais de cada família de modelos.
 - **Sincronização de Estado por Delta:** Mantém continuidade 1:1 com a conversa no Antigravity Brain transmitindo apenas os deltas de cada turno, evitando explosão de tokens.
+- **Modelos Swarm Pipeline:** `swarm:pair` e `swarm:review` encadeiam dois modelos (planejar → construir, ou rascunhar → revisar), enviando o estágio 1 como reasoning e o estágio 2 como resposta. Veja [Modelos Swarm Pipeline](#modelos-swarm-pipeline).
 - **Isolamento de Processos:** Executa instâncias do `agy` em grupos de processos dedicados (`setpgid`), garantindo encerramento limpo de processos filhos em caso de cancelamento ou timeout.
 - **Baixíssimo Consumo:** Consome ~3 MB de RAM, binário estático único compilado em Go padrão.
 
@@ -169,6 +170,28 @@ Agrupe múltiplas contas Google (ex.: separação entre contas pessoais e empres
 - `GET /v1/accounts` relata a disponibilidade, cota restante e tempo de cooldown de cada conta; `GET /v1/usage` agrega os limites de todas as contas do pool.
 
 ---
+
+## Modelos Swarm Pipeline
+
+Modelos swarm são modelos virtuais que executam um **pipeline colaborativo de 2 estágios** sobre dois modelos reais do `agy`. Use-os como qualquer outro modelo; eles aparecem em `GET /v1/models`, então Hermes, Cursor, OpenCode e outros clientes os listam automaticamente.
+
+| ID do modelo (aliases) | Estágio 1 → enviado como reasoning | Estágio 2 → enviado como conteúdo |
+| :--- | :--- | :--- |
+| `swarm:pair` (`swarm:code`, `swarm:duo`) | `gemini-3.8-flash-high` — **Arquiteto**: analisa o pedido e gera um plano acionável | `claude-sonnet-5-5-high` — **Construtor**: implementa a resposta final a partir do plano |
+| `swarm:review` (`swarm:audit`) | `claude-sonnet-5-5-high` — **Implementador**: rascunha a solução | `gemini-4-argon-high` — **Revisor**: revisão profunda, casos de borda, verificação e resposta final corrigida |
+
+```bash
+curl http://127.0.0.1:20130/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"swarm:pair","stream":true,"messages":[{"role":"user","content":"Escreva um cache LRU thread-safe em Go"}]}'
+```
+
+- **Streaming:** os tokens do Estágio 1 chegam como deltas `reasoning_content` (OpenAI `/v1/chat/completions`) ou um bloco `thinking` com `thinking_delta` (Anthropic `/v1/messages`); os do Estágio 2 chegam como `content` / `text_delta` normais. O Estágio 1 é acumulado e entregue ao Estágio 2 junto com a conversa original.
+- **Sem streaming:** `choices[0].message.content` traz a resposta do Estágio 2 e `choices[0].message.reasoning_content` o plano do Estágio 1 (Anthropic: um bloco `thinking` seguido de um bloco `text`).
+- **Resiliência:** se o Estágio 1 falhar ou vier vazio, o Estágio 2 roda direto sobre o prompt original e a requisição continua funcionando (uma nota curta é adicionada ao stream de reasoning).
+- **Pool de contas:** os dois estágios rodam sob o ambiente de conta do pool; falha de cota/autenticação em qualquer estágio faz failover para a próxima conta saudável (veja acima).
+- **Tool calling:** requisições com `tools` (loops de agente) e requisições auxiliares (títulos, resumos) pulam o pipeline e rodam apenas no modelo do Estágio 2, para que clientes com tool calling continuem funcionando. Cada estágio usa uma conversa descartável do `agy`, então requisições swarm são stateless no Anygravity.
+- Custo: uma requisição swarm consome uma requisição em cada um dos dois modelos.
 
 ## Referência da API HTTP
 

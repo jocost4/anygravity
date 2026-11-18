@@ -20,6 +20,7 @@ A lightweight, high-performance bridge written in pure Go (zero external depende
 - **Effort Mapping:** Standard OpenAI `reasoning_effort` (`low`, `medium`, `high`, `xhigh`) dynamically maps to corresponding Antigravity effort variants.
 - **Quota & Usage Monitoring:** Real-time quota monitoring via `GET /v1/usage` for 5-hour and weekly rate limits across model families.
 - **Session State & Delta Sync:** Maintains 1:1 conversation continuity in Antigravity Brain by transmitting turn deltas instead of resending full histories.
+- **Swarm Pipeline Models:** `swarm:pair` and `swarm:review` chain two models (plan → build, or draft → review), streaming stage 1 as reasoning and stage 2 as the answer. See [Swarm Pipeline Models](#swarm-pipeline-models).
 - **Process Isolation:** Runs `agy` instances in dedicated process groups (`setpgid`) with clean process tree cleanup on cancellation or timeout.
 - **Ultra-low Footprint:** Consumes ~3 MB RAM, single static binary, pure standard library.
 
@@ -167,6 +168,28 @@ Pool multiple Google accounts (e.g. personal and organization subscriptions) beh
 - Requests are spread round-robin; a session stays on the account that owns its conversation.
 - On a quota/rate-limit (or auth) error the account is parked (`ANYGRAVITY_QUOTA_COOLDOWN`, default `30m`, or the reset hint in the error) and the request fails over to the next healthy account with a **full prompt on a fresh conversation**, since conversation IDs are per-account. If every account is exhausted, non-streaming requests return `429`.
 - `GET /v1/accounts` reports each account's availability, remaining quota fraction (most constrained `/usage` bucket) and cooldown; `GET /v1/usage` aggregates per-account windows in pool mode.
+
+## Swarm Pipeline Models
+
+Swarm models are virtual models that run a **2-stage collaborative pipeline** over two real `agy` models. Pick them like any other model; they are listed in `GET /v1/models`, so Hermes, Cursor, OpenCode and other clients show them automatically.
+
+| Model ID (aliases) | Stage 1 → streamed as reasoning | Stage 2 → streamed as content |
+| :--- | :--- | :--- |
+| `swarm:pair` (`swarm:code`, `swarm:duo`) | `gemini-3.8-flash-high` — **Architect**: analyzes the request, produces an actionable plan | `claude-sonnet-5-5-high` — **Builder**: implements the final answer from the plan |
+| `swarm:review` (`swarm:audit`) | `claude-sonnet-5-5-high` — **Implementer**: drafts the solution | `gemini-4-argon-high` — **Reviewer**: deep review, edge cases, verification, corrected final answer |
+
+```bash
+curl http://127.0.0.1:20130/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"swarm:pair","stream":true,"messages":[{"role":"user","content":"Write a thread-safe LRU cache in Go"}]}'
+```
+
+- **Streaming:** Stage 1 tokens arrive as `reasoning_content` deltas (OpenAI `/v1/chat/completions`) or a `thinking` block with `thinking_delta` (Anthropic `/v1/messages`); Stage 2 tokens arrive as normal `content` / `text_delta`. Stage 1 is buffered and handed to Stage 2 together with the original conversation.
+- **Non-streaming:** `choices[0].message.content` holds the Stage 2 answer and `choices[0].message.reasoning_content` the Stage 1 plan (Anthropic: a `thinking` block followed by a `text` block).
+- **Resilience:** if Stage 1 fails or returns nothing, Stage 2 runs directly on the original prompt, so the request still succeeds (a short note is added to the reasoning stream).
+- **Account pool:** both stages run under the pool's account environment; a quota/auth failure in either stage fails over to the next healthy account (see above).
+- **Tool calling:** requests that carry `tools` (agent loops) and auxiliary helper requests (titles, summaries) skip the pipeline and run on the Stage 2 model alone, so tool-calling clients keep working. Each stage uses a fresh throw-away `agy` conversation, so swarm requests are stateless on the Anygravity side.
+- Cost: one swarm request uses one request on each of the two models.
 
 ## HTTP API Reference
 

@@ -3896,7 +3896,7 @@ func handleUsage(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleModels(w http.ResponseWriter, r *http.Request) {
-	models := getBaseModels()
+	models := listedModels()
 	type ModelEntry struct {
 		ID      string `json:"id"`
 		Object  string `json:"object"`
@@ -3922,7 +3922,10 @@ func handleModels(w http.ResponseWriter, r *http.Request) {
 func handleModelInfo(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/v1/models/")
 	id = strings.TrimSpace(id)
-	for _, m := range getBaseModels() {
+	if cfg, ok := resolveSwarmModel(id); ok {
+		id = cfg.ID
+	}
+	for _, m := range listedModels() {
 		if strings.EqualFold(m.ID, id) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -4021,6 +4024,11 @@ func catalogGeminiModelWithEffort(modelID, effort string) (ModelItem, bool) {
 }
 
 func resolveModelAndEffort(rawModel, rawEffort string) (model string, effort string, err error) {
+	// Swarm pipeline models are handled by runSwarmPipeline; any path that reaches the
+	// plain resolver (tool-calling requests, helpers) degrades to the stage 2 model.
+	if cfg, ok := resolveSwarmModel(rawModel); ok {
+		rawModel = cfg.Stage2Model
+	}
 	requested := normalizeRequestedModel(rawModel)
 	var selected ModelItem
 	var found bool
@@ -4148,6 +4156,27 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				"type":    "invalid_request_error",
 			},
 		})
+		return
+	}
+
+	if swarmCfg, ok := resolveSwarmModel(req.Model); ok && len(req.Tools) == 0 && !isAuxiliaryRequest(req.Messages, req.Tools) {
+		// Swarm pipeline model (tool-less, non-auxiliary requests only: tool-calling
+		// clients and title/summary helpers get the stage 2 model via the regular path below).
+		cfg, err := swarmCfg.withLiveModels()
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"error": map[string]string{"message": err.Error(), "type": "invalid_request_error", "code": "model_not_found"},
+			})
+			return
+		}
+		r, _, _ = selectAccountForRequest(r, nil, "")
+		runSwarmPipeline(r.Context(), w, r, cfg, swarmRequest{
+			Stream:       req.Stream,
+			IncludeUsage: req.StreamOptions != nil && req.StreamOptions.IncludeUsage,
+			Conversation: formatConversation(req.Messages, ""),
+		}, nil)
 		return
 	}
 
@@ -5131,6 +5160,25 @@ func handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	requestedModel := req.Model
+	if swarmCfg, ok := resolveSwarmModel(requestedModel); ok && len(tools) == 0 && !isAuxiliaryRequest(messages, tools) {
+		cfg, err := swarmCfg.withLiveModels()
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"type":  "error",
+				"error": map[string]string{"type": "invalid_request_error", "message": err.Error()},
+			})
+			return
+		}
+		r, _, _ = selectAccountForRequest(r, nil, "")
+		runSwarmPipeline(r.Context(), w, r, cfg, swarmRequest{
+			Anthropic:    true,
+			Stream:       req.Stream,
+			Conversation: formatConversation(messages, ""),
+		}, nil)
+		return
+	}
 	model, effort, err := resolveModelAndEffort(requestedModel, req.ReasoningEffort)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
@@ -5913,7 +5961,7 @@ func handleOllamaShow(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleOllamaTags(w http.ResponseWriter, r *http.Request) {
-	models := getBaseModels()
+	models := listedModels()
 	var list []map[string]interface{}
 	for _, m := range models {
 		list = append(list, map[string]interface{}{
@@ -6123,4 +6171,672 @@ func main() {
 	for err := range errCh {
 		log.Fatalf("Server error: %v", err)
 	}
+}
+
+
+// -----------------------------------------------------------------------------
+// Swarm Pipeline Models (swarm:pair, swarm:review)
+//
+// A swarm model is a virtual model that runs a 2-stage collaborative pipeline over
+// two real agy models. Stage 1 (planner / implementer) is streamed to the client as
+// reasoning tokens (reasoning_content / thinking); Stage 2 (builder / reviewer)
+// receives the Stage 1 output plus the original conversation and is streamed as
+// ordinary content tokens. Stage 1 failing or coming back empty never fails the
+// request: Stage 2 then runs directly on the original conversation.
+// -----------------------------------------------------------------------------
+
+// SwarmConfig describes one swarm pipeline model.
+type SwarmConfig struct {
+	ID          string // canonical model ID, e.g. "swarm:pair"
+	Name        string // human-readable name for /v1/models
+	Stage1Model string // agy model for stage 1
+	Stage2Model string // agy model for stage 2
+	Stage1Role  string // e.g. "Architect"
+	Stage2Role  string // e.g. "Builder"
+	Stage1Brief string // instruction prepended to the conversation for stage 1
+	Stage2Brief string // instruction for stage 2; %s-free, plan is appended separately
+	PlanLabel   string // how stage 2 is told to treat the stage 1 output
+}
+
+var swarmCatalog = []SwarmConfig{
+	{
+		ID:          "swarm:pair",
+		Name:        "Swarm Pair (Gemini 3.8 Flash → Claude Sonnet 5.5)",
+		Stage1Model: "gemini-3.8-flash-high",
+		Stage2Model: "claude-sonnet-5-5-high",
+		Stage1Role:  "Architect",
+		Stage2Role:  "Builder",
+		Stage1Brief: "[SWARM PIPELINE - STAGE 1 OF 2: ARCHITECT]\n" +
+			"You are the Architect. A Builder model will implement the final answer after you.\n" +
+			"Analyze the request below and produce a concise, actionable implementation plan: restate the goal, " +
+			"list requirements and constraints, call out edge cases and risks, and give ordered implementation steps " +
+			"(files, functions, interfaces, data flow). Do NOT write the full final solution or long code listings; " +
+			"short signatures or snippets are fine. Do not ask clarifying questions; state your assumptions instead.\n\n",
+		Stage2Brief: "[SWARM PIPELINE - STAGE 2 OF 2: BUILDER]\n" +
+			"You are the Builder. An Architect already analyzed the conversation below and wrote a plan (inside <architect_plan>). " +
+			"Follow the plan where it is sound, correct it where it is wrong, and now produce the complete, high-precision final answer " +
+			"for the user. Answer the user directly: do not mention the plan, the Architect or this pipeline unless it is useful to the user.\n\n",
+		PlanLabel: "architect_plan",
+	},
+	{
+		ID:          "swarm:review",
+		Name:        "Swarm Review (Claude Sonnet 5.5 → Gemini 4 Argon)",
+		Stage1Model: "claude-sonnet-5-5-high",
+		Stage2Model: "gemini-4-argon-high",
+		Stage1Role:  "Implementer",
+		Stage2Role:  "Reviewer",
+		Stage1Brief: "[SWARM PIPELINE - STAGE 1 OF 2: IMPLEMENTER]\n" +
+			"You are the Implementer. A Reviewer model will audit your work afterwards.\n" +
+			"Analyze the request below and write your best complete implementation or answer, followed by a short list of the assumptions " +
+			"you made and anything you are unsure about. Do not ask clarifying questions.\n\n",
+		Stage2Brief: "[SWARM PIPELINE - STAGE 2 OF 2: REVIEWER]\n" +
+			"You are the Reviewer. An Implementer already drafted a solution to the conversation below (inside <implementer_draft>). " +
+			"Review it deeply: check correctness, edge cases, error handling, security and performance, and verify it against the user's actual request. " +
+			"Then deliver the final, corrected and verified answer for the user, including any fixed code in full. " +
+			"Briefly list the issues you found and fixed. Answer the user directly.\n\n",
+		PlanLabel: "implementer_draft",
+	},
+}
+
+var swarmAliases = map[string]string{
+	"swarm":        "swarm:pair",
+	"swarm:code":   "swarm:pair",
+	"swarm:duo":    "swarm:pair",
+	"swarm:audit":  "swarm:review",
+	"swarm:verify": "swarm:review",
+}
+
+// resolveSwarmModel recognizes swarm pipeline model IDs (and their aliases).
+// It tolerates provider prefixes ("anygravity/swarm:pair") and the colon-free form ("swarm-pair").
+func resolveSwarmModel(raw string) (SwarmConfig, bool) {
+	m := normalizeRequestedModel(raw)
+	if rest, ok := strings.CutPrefix(m, "swarm-"); ok {
+		m = "swarm:" + rest
+	}
+	if !strings.HasPrefix(m, "swarm") {
+		return SwarmConfig{}, false
+	}
+	if canon, ok := swarmAliases[m]; ok {
+		m = canon
+	}
+	for _, c := range swarmCatalog {
+		if c.ID == m {
+			return c, true
+		}
+	}
+	return SwarmConfig{}, false
+}
+
+// withLiveModels maps the stage model IDs onto the live agy catalog (prefix/effort resolution).
+func (c SwarmConfig) withLiveModels() (SwarmConfig, error) {
+	m1, _, err := resolveModelAndEffort(c.Stage1Model, "")
+	if err != nil {
+		return c, fmt.Errorf("swarm %s stage 1: %w", c.ID, err)
+	}
+	m2, _, err := resolveModelAndEffort(c.Stage2Model, "")
+	if err != nil {
+		return c, fmt.Errorf("swarm %s stage 2: %w", c.ID, err)
+	}
+	c.Stage1Model, c.Stage2Model = m1, m2
+	return c, nil
+}
+
+func swarmModelItems() []ModelItem {
+	items := make([]ModelItem, 0, len(swarmCatalog))
+	for _, c := range swarmCatalog {
+		items = append(items, ModelItem{ID: c.ID, Name: c.Name})
+	}
+	return items
+}
+
+// listedModels is the catalog exposed by the model-listing endpoints: base agy models plus swarm models.
+func listedModels() []ModelItem {
+	return append(getBaseModels(), swarmModelItems()...)
+}
+
+const swarmMaxPlanChars = 24000
+
+func (c SwarmConfig) stage1Prompt(conversation string) string {
+	return c.Stage1Brief + conversation
+}
+
+func (c SwarmConfig) stage2Prompt(conversation, plan string) string {
+	if len(plan) > swarmMaxPlanChars {
+		plan = utf8Head(plan, swarmMaxPlanChars) + "\n[... plan truncated ...]"
+	}
+	return c.Stage2Brief + "<" + c.PlanLabel + ">\n" + plan + "\n</" + c.PlanLabel + ">\n\n" + conversation
+}
+
+// swarmStageFunc runs one pipeline stage on one agy model, calling onDelta for every text delta.
+type swarmStageFunc func(ctx context.Context, acct *Account, model, prompt string, onDelta func(string)) agyStreamOutcome
+
+// runSwarmAgyStage is the production stage runner: a fresh, tool-less agy conversation per stage.
+func runSwarmAgyStage(ctx context.Context, acct *Account, model, prompt string, onDelta func(string)) agyStreamOutcome {
+	args := []string{
+		"--disable-slash-commands",
+		"--dangerously-skip-permissions",
+		"--output-format", "stream-json",
+	}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	return runAgyStreamFor(ctx, acct, args, prompt+"\n", agyStreamHooks{OnTextDelta: onDelta})
+}
+
+// swarmCleanupConv removes the throw-away agy conversations created by the stages.
+// It is a variable so tests can stub it out.
+var swarmCleanupConv = func(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	go func() {
+		time.Sleep(5 * time.Second)
+		for _, id := range ids {
+			for _, bDir := range allBrainDirs() {
+				p := filepath.Join(bDir, id)
+				if _, err := os.Stat(p); err == nil {
+					_ = os.RemoveAll(p)
+				}
+			}
+		}
+	}()
+}
+
+// swarmSink receives the pipeline output in a protocol-specific way.
+type swarmSink interface {
+	Begin()
+	Reasoning(text string) // stage 1 output
+	Content(text string)   // stage 2 output
+	Finish(res swarmResult)
+	Fail(res swarmResult)
+	Close()
+}
+
+type swarmResult struct {
+	Cfg            SwarmConfig
+	Plan           string // stage 1 output (empty if stage 1 failed)
+	Answer         string // stage 2 output
+	Fallback       bool   // stage 1 produced nothing; stage 2 ran on the original conversation
+	Stage1, Stage2 agyStreamOutcome
+	PromptChars    int
+	Err            string // non-empty if the pipeline produced no answer
+	ErrKind        string // "quota", "auth" or ""
+	ConvIDs        []string
+}
+
+// runSwarmStage runs one stage with the usual retry / account-failover semantics. Failover and
+// retries only happen while nothing has been streamed yet, so a client never sees a restart.
+func runSwarmStage(ctx context.Context, run swarmStageFunc, acct *Account, tried map[string]bool, model, prompt string, onDelta func(string)) (string, *Account, agyStreamOutcome) {
+	var out agyStreamOutcome
+	var text strings.Builder
+	retried := false
+	for attempt := 1; attempt <= maxExecAttempts(acct); attempt++ {
+		if attempt > 1 {
+			if ctx.Err() != nil {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		text.Reset()
+		out = run(ctx, acct, model, prompt, func(d string) {
+			text.WriteString(d)
+			if onDelta != nil {
+				onDelta(d)
+			}
+		})
+		if out.StopReason == agyStopStartError || out.StopReason == agyStopCanceled {
+			break
+		}
+		if acct != nil && text.Len() == 0 {
+			if kind, cooldown, detail := out.accountFailure(); kind != "" {
+				if next := accountPool.Failover(acct, tried, kind, cooldown, detail); next != nil {
+					acct = next
+					continue
+				}
+				break
+			}
+		}
+		if out.ResultReceived && text.Len() == 0 && out.ResultResponse != "" {
+			text.WriteString(out.ResultResponse)
+			if onDelta != nil {
+				onDelta(out.ResultResponse)
+			}
+		}
+		if out.ResultReceived || text.Len() > 0 || !out.retryable() || retried {
+			break
+		}
+		retried = true
+		log.Printf("[Swarm] stage on %s failed (err=%v, stderr=%s); retrying", model, out.WaitErr, out.Stderr)
+	}
+	return text.String(), acct, out
+}
+
+// executeSwarm runs the two stages, feeding the sink. It never returns before both stages finished
+// (or the context ended); finalizing the response is the caller's job.
+func executeSwarm(ctx context.Context, acct *Account, cfg SwarmConfig, conversation string, run swarmStageFunc, sink swarmSink) swarmResult {
+	res := swarmResult{Cfg: cfg}
+	tried := map[string]bool{}
+
+	// Stage 1: plan / draft, streamed as reasoning.
+	p1 := cfg.stage1Prompt(conversation)
+	res.PromptChars += len(p1)
+	ctx1, cancel1 := context.WithTimeout(ctx, StreamTimeout)
+	plan, acct, out1 := runSwarmStage(ctx1, run, acct, tried, cfg.Stage1Model, p1, sink.Reasoning)
+	cancel1()
+	res.Stage1 = out1
+	res.Plan = strings.TrimSpace(plan)
+	if out1.ConvID != "" {
+		res.ConvIDs = append(res.ConvIDs, out1.ConvID)
+	}
+	if ctx.Err() != nil {
+		res.Err = "request canceled by client"
+		return res
+	}
+
+	// Stage 2: build / review, streamed as content.
+	var p2 string
+	if res.Plan == "" {
+		res.Fallback = true
+		log.Printf("[Swarm] %s stage 1 (%s) produced no output (reason=%s, err=%v); falling back to stage 2 on the original prompt",
+			cfg.ID, cfg.Stage1Model, out1.StopReason, out1.WaitErr)
+		sink.Reasoning(fmt.Sprintf("[%s unavailable (%s); continuing with %s directly]\n", cfg.Stage1Role, cfg.Stage1Model, cfg.Stage2Role))
+		p2 = conversation
+	} else {
+		p2 = cfg.stage2Prompt(conversation, res.Plan)
+	}
+	res.PromptChars += len(p2)
+	// Respect the account pool: never start stage 2 on an account that was parked meanwhile.
+	if acct != nil && !acct.Available() {
+		if next := accountPool.NextAvailable(); next != nil {
+			acct = next
+		}
+	}
+	ctx2, cancel2 := context.WithTimeout(ctx, StreamTimeout)
+	answer, _, out2 := runSwarmStage(ctx2, run, acct, tried, cfg.Stage2Model, p2, sink.Content)
+	cancel2()
+	res.Stage2 = out2
+	res.Answer = answer
+	if out2.ConvID != "" {
+		res.ConvIDs = append(res.ConvIDs, out2.ConvID)
+	}
+	if strings.TrimSpace(answer) == "" {
+		res.Err = out2.failureMessage()
+		res.ErrKind, _, _ = out2.accountFailure()
+		return res
+	}
+	if notice := streamCompletionNotice(out2, true); notice != "" {
+		sink.Content(notice)
+		res.Answer += notice
+	}
+	return res
+}
+
+// swarmRequest carries the protocol-level parameters of a swarm request.
+type swarmRequest struct {
+	Anthropic    bool // Anthropic Messages API instead of OpenAI chat completions
+	Stream       bool
+	IncludeUsage bool   // OpenAI stream_options.include_usage
+	Conversation string // the formatted conversation (tool-less)
+	ID           string // completion ID
+}
+
+// runSwarmPipeline serves one swarm request end to end: sink selection, execution slot,
+// both stages, response finalization and conversation cleanup.
+func runSwarmPipeline(ctx context.Context, w http.ResponseWriter, r *http.Request, cfg SwarmConfig, sreq swarmRequest, run swarmStageFunc) {
+	if run == nil {
+		run = runSwarmAgyStage
+	}
+	created := time.Now().Unix()
+	if sreq.ID == "" {
+		prefix := "chatcmpl-swarm-"
+		if sreq.Anthropic {
+			prefix = "msg-swarm-"
+		}
+		sreq.ID = fmt.Sprintf("%s%d", prefix, time.Now().UnixNano())
+	}
+	promptTokens := len(sreq.Conversation) / 4
+	if promptTokens < 1 {
+		promptTokens = 1
+	}
+
+	var sink swarmSink
+	switch {
+	case sreq.Stream:
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		sw := &sseWriter{w: w, f: flusher, done: make(chan struct{})}
+		if sreq.Anthropic {
+			sink = &anthropicSwarmStreamSink{sseWriter: sw, id: sreq.ID, model: cfg.ID, promptTokens: promptTokens}
+		} else {
+			sink = &openAISwarmStreamSink{sseWriter: sw, id: sreq.ID, model: cfg.ID, created: created, includeUsage: sreq.IncludeUsage, promptTokens: promptTokens}
+		}
+	case sreq.Anthropic:
+		sink = &anthropicSwarmJSONSink{w: w, id: sreq.ID, model: cfg.ID, promptTokens: promptTokens}
+	default:
+		sink = &openAISwarmJSONSink{w: w, id: sreq.ID, model: cfg.ID, created: created, promptTokens: promptTokens}
+	}
+	defer sink.Close()
+	sink.Begin()
+
+	select {
+	case agySem <- struct{}{}:
+		defer func() { <-agySem }()
+	case <-ctx.Done():
+		sink.Fail(swarmResult{Cfg: cfg, Err: "request canceled while waiting for execution slot"})
+		return
+	}
+
+	log.Printf("[Swarm] %s: %s=%s -> %s=%s stream=%v anthropic=%v promptLen=%d",
+		cfg.ID, cfg.Stage1Role, cfg.Stage1Model, cfg.Stage2Role, cfg.Stage2Model, sreq.Stream, sreq.Anthropic, len(sreq.Conversation))
+	res := executeSwarm(ctx, accountFromContext(r.Context()), cfg, sreq.Conversation, run, sink)
+	swarmCleanupConv(res.ConvIDs)
+	if res.Err != "" {
+		log.Printf("[Swarm] %s failed: %s", cfg.ID, res.Err)
+		sink.Fail(res)
+		return
+	}
+	sink.Finish(res)
+}
+
+// swarmUsage estimates token usage (chars/4, consistent with the rest of the proxy).
+func swarmUsage(promptTokens int, res swarmResult) (in, out int) {
+	in = promptTokens
+	if extra := res.PromptChars / 4; extra > in {
+		in = extra
+	}
+	out = (len(res.Plan) + len(res.Answer)) / 4
+	if out < 1 {
+		out = 1
+	}
+	return in, out
+}
+
+// --- SSE plumbing shared by the streaming sinks ---
+
+type sseWriter struct {
+	mu   sync.Mutex
+	w    http.ResponseWriter
+	f    http.Flusher
+	last atomic.Int64
+	done chan struct{}
+	once sync.Once
+}
+
+func (s *sseWriter) write(msg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fmt.Fprint(s.w, msg)
+	s.f.Flush()
+	s.last.Store(time.Now().Unix())
+}
+
+func (s *sseWriter) headers(extra map[string]string) {
+	h := s.w.Header()
+	h.Set("Content-Type", "text/event-stream; charset=utf-8")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	for k, v := range extra {
+		h.Set(k, v)
+	}
+	s.last.Store(time.Now().Unix())
+	// Keep proxies and clients alive while a stage is silent (agy cold start, long thinking).
+	go func() {
+		t := time.NewTicker(10 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				if time.Now().Unix()-s.last.Load() >= 10 {
+					s.write(": ping\n\n")
+				}
+			case <-s.done:
+				return
+			}
+		}
+	}()
+}
+
+func (s *sseWriter) Close() { s.once.Do(func() { close(s.done) }) }
+
+// --- OpenAI streaming sink ---
+
+type openAISwarmStreamSink struct {
+	*sseWriter
+	id           string
+	model        string
+	created      int64
+	includeUsage bool
+	promptTokens int
+}
+
+func (s *openAISwarmStreamSink) chunk(delta map[string]interface{}, finish interface{}, usage map[string]interface{}) {
+	c := map[string]interface{}{
+		"id":      s.id,
+		"object":  "chat.completion.chunk",
+		"created": s.created,
+		"model":   s.model,
+		"choices": []map[string]interface{}{{"index": 0, "delta": delta, "finish_reason": finish}},
+	}
+	if usage != nil {
+		c["usage"] = usage
+	}
+	b, _ := json.Marshal(c)
+	s.write(fmt.Sprintf("data: %s\n\n", b))
+}
+
+func (s *openAISwarmStreamSink) Begin() {
+	s.headers(nil)
+	s.chunk(map[string]interface{}{"role": "assistant"}, nil, nil)
+}
+func (s *openAISwarmStreamSink) Reasoning(t string) {
+	if t != "" {
+		s.chunk(map[string]interface{}{"reasoning_content": t}, nil, nil)
+	}
+}
+func (s *openAISwarmStreamSink) Content(t string) {
+	if t != "" {
+		s.chunk(map[string]interface{}{"content": t}, nil, nil)
+	}
+}
+func (s *openAISwarmStreamSink) Finish(res swarmResult) {
+	in, out := swarmUsage(s.promptTokens, res)
+	usage := map[string]interface{}{"prompt_tokens": in, "completion_tokens": out, "total_tokens": in + out}
+	if s.includeUsage {
+		s.chunk(map[string]interface{}{}, "stop", nil)
+		ub, _ := json.Marshal(map[string]interface{}{
+			"id": s.id, "object": "chat.completion.chunk", "created": s.created, "model": s.model,
+			"choices": []map[string]interface{}{}, "usage": usage,
+		})
+		s.write(fmt.Sprintf("data: %s\n\n", ub))
+	} else {
+		s.chunk(map[string]interface{}{}, "stop", usage)
+	}
+	s.write("data: [DONE]\n\n")
+}
+func (s *openAISwarmStreamSink) Fail(res swarmResult) {
+	s.chunk(map[string]interface{}{"content": fmt.Sprintf("\n\n[Antigravity Error: %s]", res.Err)}, "stop", nil)
+	s.write("data: [DONE]\n\n")
+}
+
+// --- OpenAI non-streaming sink ---
+
+type openAISwarmJSONSink struct {
+	w            http.ResponseWriter
+	id, model    string
+	created      int64
+	promptTokens int
+}
+
+func (s *openAISwarmJSONSink) Begin()           {}
+func (s *openAISwarmJSONSink) Reasoning(string) {}
+func (s *openAISwarmJSONSink) Content(string)   {}
+func (s *openAISwarmJSONSink) Close()           {}
+func (s *openAISwarmJSONSink) Finish(res swarmResult) {
+	msg := map[string]interface{}{"role": "assistant", "content": res.Answer}
+	if reasoning := res.reasoningText(); reasoning != "" {
+		msg["reasoning_content"] = reasoning
+	}
+	in, out := swarmUsage(s.promptTokens, res)
+	s.w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(s.w).Encode(map[string]interface{}{
+		"id": s.id, "object": "chat.completion", "created": s.created, "model": s.model,
+		"choices": []map[string]interface{}{{"index": 0, "message": msg, "finish_reason": "stop"}},
+		"usage":   map[string]interface{}{"prompt_tokens": in, "completion_tokens": out, "total_tokens": in + out},
+	})
+}
+func (s *openAISwarmJSONSink) Fail(res swarmResult) {
+	status := http.StatusInternalServerError
+	typ := "api_error"
+	if res.ErrKind == "quota" {
+		status, typ = http.StatusTooManyRequests, "rate_limit_error"
+	}
+	s.w.Header().Set("Content-Type", "application/json")
+	s.w.WriteHeader(status)
+	_ = json.NewEncoder(s.w).Encode(map[string]interface{}{
+		"error": map[string]string{"message": "AGY Error: " + res.Err, "type": typ},
+	})
+}
+
+// reasoningText is the stage 1 output as shown to the client (including the fallback note).
+func (r swarmResult) reasoningText() string {
+	if r.Plan != "" {
+		return r.Plan
+	}
+	if r.Fallback {
+		return fmt.Sprintf("[%s unavailable (%s); continued with %s directly]", r.Cfg.Stage1Role, r.Cfg.Stage1Model, r.Cfg.Stage2Role)
+	}
+	return ""
+}
+
+// --- Anthropic streaming sink ---
+
+type anthropicSwarmStreamSink struct {
+	*sseWriter
+	id, model    string
+	promptTokens int
+	idx          int
+	thinkingOpen bool
+	textOpen     bool
+}
+
+func (s *anthropicSwarmStreamSink) event(name string, v interface{}) {
+	b, _ := json.Marshal(v)
+	s.write(fmt.Sprintf("event: %s\ndata: %s\n\n", name, b))
+}
+
+func (s *anthropicSwarmStreamSink) Begin() {
+	s.headers(map[string]string{"anthropic-version": "2023-06-01"})
+	s.event("message_start", map[string]interface{}{
+		"type": "message_start",
+		"message": map[string]interface{}{
+			"id": s.id, "type": "message", "role": "assistant", "model": s.model,
+			"content": []interface{}{}, "stop_reason": nil, "stop_sequence": nil,
+			"usage": map[string]interface{}{"input_tokens": s.promptTokens, "output_tokens": 1},
+		},
+	})
+}
+func (s *anthropicSwarmStreamSink) Reasoning(t string) {
+	if t == "" || s.textOpen {
+		return
+	}
+	if !s.thinkingOpen {
+		s.thinkingOpen = true
+		s.event("content_block_start", map[string]interface{}{
+			"type": "content_block_start", "index": s.idx,
+			"content_block": map[string]interface{}{"type": "thinking", "thinking": "", "signature": ""},
+		})
+	}
+	s.event("content_block_delta", map[string]interface{}{
+		"type": "content_block_delta", "index": s.idx,
+		"delta": map[string]interface{}{"type": "thinking_delta", "thinking": t},
+	})
+}
+func (s *anthropicSwarmStreamSink) closeThinking() {
+	if s.thinkingOpen {
+		s.event("content_block_stop", map[string]interface{}{"type": "content_block_stop", "index": s.idx})
+		s.idx++
+		s.thinkingOpen = false
+	}
+}
+func (s *anthropicSwarmStreamSink) Content(t string) {
+	if t == "" {
+		return
+	}
+	s.closeThinking()
+	if !s.textOpen {
+		s.textOpen = true
+		s.event("content_block_start", map[string]interface{}{
+			"type": "content_block_start", "index": s.idx,
+			"content_block": map[string]interface{}{"type": "text", "text": ""},
+		})
+	}
+	s.event("content_block_delta", map[string]interface{}{
+		"type": "content_block_delta", "index": s.idx,
+		"delta": map[string]interface{}{"type": "text_delta", "text": t},
+	})
+}
+func (s *anthropicSwarmStreamSink) Finish(res swarmResult) {
+	s.closeThinking()
+	if s.textOpen {
+		s.event("content_block_stop", map[string]interface{}{"type": "content_block_stop", "index": s.idx})
+		s.idx++
+		s.textOpen = false
+	}
+	_, out := swarmUsage(s.promptTokens, res)
+	s.event("message_delta", map[string]interface{}{
+		"type":  "message_delta",
+		"delta": map[string]interface{}{"stop_reason": "end_turn", "stop_sequence": nil},
+		"usage": map[string]interface{}{"output_tokens": out},
+	})
+	s.event("message_stop", map[string]interface{}{"type": "message_stop"})
+}
+func (s *anthropicSwarmStreamSink) Fail(res swarmResult) {
+	s.event("error", map[string]interface{}{
+		"type":  "error",
+		"error": map[string]string{"type": "api_error", "message": res.Err},
+	})
+}
+
+// --- Anthropic non-streaming sink ---
+
+type anthropicSwarmJSONSink struct {
+	w            http.ResponseWriter
+	id, model    string
+	promptTokens int
+}
+
+func (s *anthropicSwarmJSONSink) Begin()           {}
+func (s *anthropicSwarmJSONSink) Reasoning(string) {}
+func (s *anthropicSwarmJSONSink) Content(string)   {}
+func (s *anthropicSwarmJSONSink) Close()           {}
+func (s *anthropicSwarmJSONSink) Finish(res swarmResult) {
+	var blocks []map[string]interface{}
+	if reasoning := res.reasoningText(); reasoning != "" {
+		blocks = append(blocks, map[string]interface{}{"type": "thinking", "thinking": reasoning, "signature": ""})
+	}
+	blocks = append(blocks, map[string]interface{}{"type": "text", "text": res.Answer})
+	in, out := swarmUsage(s.promptTokens, res)
+	s.w.Header().Set("Content-Type", "application/json")
+	s.w.Header().Set("anthropic-version", "2023-06-01")
+	_ = json.NewEncoder(s.w).Encode(map[string]interface{}{
+		"id": s.id, "type": "message", "role": "assistant", "model": s.model,
+		"content": blocks, "stop_reason": "end_turn", "stop_sequence": nil,
+		"usage": map[string]interface{}{"input_tokens": in, "output_tokens": out},
+	})
+}
+func (s *anthropicSwarmJSONSink) Fail(res swarmResult) {
+	status, typ := http.StatusInternalServerError, "api_error"
+	if res.ErrKind == "quota" {
+		status, typ = http.StatusTooManyRequests, "rate_limit_error"
+	}
+	s.w.Header().Set("Content-Type", "application/json")
+	s.w.WriteHeader(status)
+	_ = json.NewEncoder(s.w).Encode(map[string]interface{}{
+		"type":  "error",
+		"error": map[string]string{"type": typ, "message": "AGY Error: " + res.Err},
+	})
 }
