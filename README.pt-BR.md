@@ -141,6 +141,35 @@ O Anygravity mapeia requisições dinamicamente para os modelos disponíveis no 
 
 ---
 
+## Pool de Múltiplas Contas (Multi-Account)
+
+Agrupe múltiplas contas Google (ex.: separação entre contas pessoais e empresariais) sob um único endpoint. Cada conta funciona como um perfil isolado do `agy` em `~/.anygravity/profiles/<nome>` (utilizado como `$HOME` do agy; configure outra raiz com `ANYGRAVITY_PROFILES_DIR`).
+
+```bash
+./anygravity auth conta1     # alias: login. Abre o agy; faça login no navegador uma vez e saia (/exit)
+./anygravity auth conta2
+./anygravity accounts        # lista os perfis cadastrados
+```
+
+> [!WARNING]
+> **Aviso de Uso Justo e Termos de Serviço (Use por sua conta e risco):**  
+> O suporte a múltiplas contas foi desenvolvido para cenários legítimos de trabalho, como balanceamento entre licenças pagas de uma equipe ou alternância entre conta pessoal e corporativa.
+> 
+> Encadear múltiplos períodos de testes gratuitos (como testes do Google One AI Premium ou Google AI Ultra) ou automatizar a rotação de contas para contornar limites de cota **viola os Termos Adicionais de Serviço de IA Generativa do Google e as Políticas de Testes Promocionais**. Failovers rápidos e automatizados originados da mesma máquina/IP podem acionar os sistemas automáticos de detecção de abuso, acarretando no cancelamento dos testes ou suspensão das contas/perfis de pagamento (Google Pay).
+> 
+> **O Anygravity disponibiliza esta funcionalidade estritamente para fins educacionais e de roteamento legítimo. Você é o único responsável pela conformidade com os termos de serviço dos seus provedores. Use por sua conta e risco.**
+> 
+> **Como desativar / manter o modo clássico (legacy):**
+> - Por padrão, se não houver pastas criadas em `~/.anygravity/profiles/`, o Anygravity roda no modo clássico de conta única.
+> - Para forçar a desativação do pool mesmo com pastas de perfis existentes, defina `ANYGRAVITY_DISABLE_POOL=1` ou execute o binário com `--disable-pool`.
+
+- Os perfis são detectados na inicialização e a cada 60s (sem necessidade de reiniciar o serviço). Sem perfis (ou quando desativado), o Anygravity roda no modo de conta única exatamente como antes.
+- As requisições são distribuídas em round-robin; sessões ativas permanecem na conta dona de sua conversa.
+- Ao ocorrer erro de cota ou rate-limit (429), a conta é pausada temporariamente (`ANYGRAVITY_QUOTA_COOLDOWN`, padrão `30m`) e a requisição tenta a próxima conta saudável com **prompt completo (fresh anchor)**, já que os IDs de conversa são isolados por conta. Se todas as contas se esgotarem, requisições não-streaming retornam `429`.
+- `GET /v1/accounts` relata a disponibilidade, cota restante e tempo de cooldown de cada conta; `GET /v1/usage` agrega os limites de todas as contas do pool.
+
+---
+
 ## Referência da API HTTP
 
 | Método | Endpoint | Descrição |

@@ -141,6 +141,33 @@ Anygravity dynamically maps requests to the available models in your local `agy`
 
 ---
 
+## Multi-Account Pool
+
+Pool multiple Google accounts (e.g. personal and organization subscriptions) behind one endpoint. Each account is an isolated agy profile in `~/.anygravity/profiles/<name>` (used as `$HOME` for agy; override the root with `ANYGRAVITY_PROFILES_DIR`).
+
+```bash
+./anygravity auth account1     # also: login. Opens agy; sign in with Google once, then exit
+./anygravity auth account2
+./anygravity accounts          # list profiles
+```
+
+> [!WARNING]
+> **Fair Use & Terms of Service Disclaimer (Use At Your Own Risk):**  
+> Multi-account pooling is provided for legitimate workflows, such as balancing across multiple paid corporate seats or separating personal and organizational accounts.
+> 
+> Chaining multiple promotional free trials (e.g. Google One AI Premium / Google AI Ultra trials) or automating account rotation to circumvent rate limits and quotas **violates Google's Generative AI Additional Terms of Service and Promotional Trial Policies**. Rapid automated failover from the same machine/IP may trigger automated anti-abuse protections, leading to trial cancellation or account/Google Payments suspension.
+> 
+> **Anygravity provides this feature for educational and legitimate routing purposes. You are solely responsible for complying with the service terms of your AI providers. Use at your own risk.**
+> 
+> **How to keep disabled / force legacy mode:**
+> - By default, if no profiles exist in `~/.anygravity/profiles/`, Anygravity runs in single-account legacy mode.
+> - To explicitly disable the pool even if profile folders exist, set `ANYGRAVITY_DISABLE_POOL=1` or launch with `--disable-pool`.
+
+- Profiles are discovered at startup and every 60s (no restart needed). With **no profiles** (or when disabled), Anygravity runs in legacy single-account mode exactly as before.
+- Requests are spread round-robin; a session stays on the account that owns its conversation.
+- On a quota/rate-limit (or auth) error the account is parked (`ANYGRAVITY_QUOTA_COOLDOWN`, default `30m`, or the reset hint in the error) and the request fails over to the next healthy account with a **full prompt on a fresh conversation**, since conversation IDs are per-account. If every account is exhausted, non-streaming requests return `429`.
+- `GET /v1/accounts` reports each account's availability, remaining quota fraction (most constrained `/usage` bucket) and cooldown; `GET /v1/usage` aggregates per-account windows in pool mode.
+
 ## HTTP API Reference
 
 | Method | Endpoint | Description |

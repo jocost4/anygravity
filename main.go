@@ -153,13 +153,44 @@ func agyEnv() []string {
 	return append(os.Environ(), "PATH="+filepath.Join(os.Getenv("HOME"), ".local/bin")+":"+os.Getenv("PATH"))
 }
 
-// newAgyCmd builds an agy command that runs in its own process group, so the whole
+// agyEnvFor returns the environment agy runs under. With a nil account it is the
+// legacy single-account environment (machine default $HOME). With an account, HOME is
+// replaced by the profile directory so agy uses that account's credentials, config and
+// brain/conversation store; XDG base dirs are dropped so they cannot leak the default
+// account's state into the profile. PATH still points at the real ~/.local/bin.
+func agyEnvFor(acct *Account) []string {
+	if acct == nil {
+		return agyEnv()
+	}
+	realHome := os.Getenv("HOME")
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		switch {
+		case strings.HasPrefix(kv, "HOME="), strings.HasPrefix(kv, "PATH="),
+			strings.HasPrefix(kv, "XDG_CONFIG_HOME="), strings.HasPrefix(kv, "XDG_DATA_HOME="),
+			strings.HasPrefix(kv, "XDG_STATE_HOME="), strings.HasPrefix(kv, "XDG_CACHE_HOME="):
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"HOME="+acct.HomeDir,
+		"PATH="+filepath.Join(realHome, ".local/bin")+":"+os.Getenv("PATH"),
+	)
+	return env
+}
+
+// newAgyCmd builds an agy command for the legacy (default account) environment.
+func newAgyCmd(args []string) *exec.Cmd { return newAgyCmdFor(nil, args) }
+
+// newAgyCmdFor builds an agy command that runs in its own process group, so the whole
 // tree (agy + MCP servers + language servers + anything it spawned) can be signalled.
-func newAgyCmd(args []string) *exec.Cmd {
+// When acct is non-nil it runs under that account's isolated HOME.
+func newAgyCmdFor(acct *Account, args []string) *exec.Cmd {
 	cmd := exec.Command(agyBin, args...)
 	cmd.Dir = workspaceDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = agyEnv()
+	cmd.Env = agyEnvFor(acct)
 	// Bound Wait() if a grandchild that escaped the group keeps stdout/stderr open.
 	cmd.WaitDelay = 3 * time.Second
 	return cmd
@@ -384,6 +415,11 @@ type agyStreamEvent struct {
 //
 // The agy process group is always reaped before returning.
 func runAgyStream(ctx context.Context, args []string, prompt string, hooks agyStreamHooks) agyStreamOutcome {
+	return runAgyStreamFor(ctx, nil, args, prompt, hooks)
+}
+
+// runAgyStreamFor is runAgyStream under a specific pool account (nil = legacy default).
+func runAgyStreamFor(ctx context.Context, acct *Account, args []string, prompt string, hooks agyStreamHooks) agyStreamOutcome {
 	var out agyStreamOutcome
 	start := time.Now()
 	defer func() { out.Elapsed = time.Since(start) }()
@@ -395,7 +431,7 @@ func runAgyStream(ctx context.Context, args []string, prompt string, hooks agySt
 		hooks.OnTextDelta = func(string) {}
 	}
 
-	cmd := newAgyCmd(args)
+	cmd := newAgyCmdFor(acct, args)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		out.StopReason, out.StartErr = agyStopStartError, err
@@ -1052,6 +1088,787 @@ When a tool is needed, output:
 }
 
 // -----------------------------------------------------------------------------
+// Multi-Account Pool & Routing
+// -----------------------------------------------------------------------------
+//
+// Each Google account lives in its own profile directory
+// (~/.anygravity/profiles/<name>) that is used as $HOME when agy runs, so every
+// account has isolated credentials and its own brain/conversation store. With no
+// profiles present the pool is disabled and Anygravity behaves exactly like the
+// legacy single-account bridge.
+
+var profileNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+var flagDisablePool bool
+
+// isPoolDisabled reports whether multi-account pooling is explicitly turned off via flag or environment.
+func isPoolDisabled() bool {
+	if flagDisablePool {
+		return true
+	}
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("ANYGRAVITY_DISABLE_POOL")))
+	return v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+// profilesRoot is where account profiles live (override: ANYGRAVITY_PROFILES_DIR).
+func profilesRoot() string {
+	if d := strings.TrimSpace(os.Getenv("ANYGRAVITY_PROFILES_DIR")); d != "" {
+		return d
+	}
+	return filepath.Join(os.Getenv("HOME"), ".anygravity", "profiles")
+}
+
+// Account is one Google account (agy profile) in the pool.
+type Account struct {
+	Name    string // profile name, e.g. "ultra1"
+	HomeDir string // profile directory, used as $HOME for agy
+
+	mu                 sync.Mutex
+	RemainingFraction  float64   // most constrained /usage bucket (0..1); -1 = unknown
+	QuotaExceededUntil time.Time // account is skipped until this instant
+	LastUsed           time.Time
+	LastUsageCheck     time.Time
+	LastFailure        string
+	usageGroups        []AgyUsageGroup
+}
+
+func newAccount(name, home string) *Account {
+	return &Account{Name: name, HomeDir: home, RemainingFraction: -1}
+}
+
+// Available reports whether the account is not cooling down after a quota/auth error.
+func (a *Account) Available() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !time.Now().Before(a.QuotaExceededUntil)
+}
+
+// MarkQuotaExceeded takes the account out of rotation for d (never shortens an
+// existing cooldown).
+func (a *Account) MarkQuotaExceeded(d time.Duration, reason string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if until := time.Now().Add(d); until.After(a.QuotaExceededUntil) {
+		a.QuotaExceededUntil = until
+	}
+	a.LastFailure = utf8Head(strings.TrimSpace(reason), 200)
+}
+
+func (a *Account) touch() {
+	a.mu.Lock()
+	a.LastUsed = time.Now()
+	a.mu.Unlock()
+}
+
+// BrainDirs lists the conversation stores agy uses under this account's HOME.
+func (a *Account) BrainDirs() []string {
+	return []string{
+		filepath.Join(a.HomeDir, ".gemini/antigravity-cli/brain"),
+		filepath.Join(a.HomeDir, ".gemini/antigravity/brain"),
+	}
+}
+
+// HasConversation reports whether convID exists in this account's brain store.
+// Conversation IDs are per-account and must never be replayed on another account.
+func (a *Account) HasConversation(convID string) bool {
+	if convID == "" || strings.ContainsAny(convID, `/\`) || strings.Contains(convID, "..") {
+		return false
+	}
+	for _, d := range a.BrainDirs() {
+		if _, err := os.Stat(filepath.Join(d, convID)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// RefreshUsage runs `agy /usage` under this account and records the remaining quota.
+// If every bucket is empty the account is parked until the earliest reset.
+func (a *Account) RefreshUsage(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, agyBin, "--print", "/usage", "--output-format", "json")
+	cmd.Dir = workspaceDir
+	cmd.Env = agyEnvFor(a)
+	out, err := cmd.Output()
+	if err != nil {
+		return err
+	}
+	var res AgyUsageOutput
+	if err := json.Unmarshal(out, &res); err != nil {
+		return err
+	}
+	a.applyUsage(res.Command.Data.Groups)
+	return nil
+}
+
+func (a *Account) applyUsage(groups []AgyUsageGroup) {
+	remaining := -1.0
+	exhausted := true
+	var earliestReset time.Time
+	for _, g := range groups {
+		for _, b := range g.Buckets {
+			if remaining < 0 || b.RemainingFraction < remaining {
+				remaining = b.RemainingFraction
+			}
+			if b.RemainingFraction > 0 {
+				exhausted = false
+			} else if t, err := time.Parse(time.RFC3339, b.ResetTime); err == nil && (earliestReset.IsZero() || t.Before(earliestReset)) {
+				earliestReset = t
+			}
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.usageGroups = groups
+	a.LastUsageCheck = time.Now()
+	a.RemainingFraction = remaining
+	if remaining >= 0 && exhausted {
+		until := earliestReset
+		if until.IsZero() || !until.After(time.Now()) {
+			until = time.Now().Add(quotaCooldown())
+		}
+		if until.After(a.QuotaExceededUntil) {
+			a.QuotaExceededUntil = until
+		}
+		a.LastFailure = "usage: all quota buckets exhausted"
+	}
+}
+
+// AccountStatus is the JSON view of an Account (/v1/accounts, /v1/usage).
+type AccountStatus struct {
+	Name               string          `json:"name"`
+	HomeDir            string          `json:"home_dir"`
+	Available          bool            `json:"available"`
+	RemainingFraction  *float64        `json:"remaining_fraction"`
+	QuotaExceededUntil *time.Time      `json:"quota_exceeded_until,omitempty"`
+	LastUsed           *time.Time      `json:"last_used,omitempty"`
+	LastUsageCheck     *time.Time      `json:"last_usage_check,omitempty"`
+	LastFailure        string          `json:"last_failure,omitempty"`
+	UsageGroups        []AgyUsageGroup `json:"usage_groups,omitempty"`
+}
+
+func (a *Account) Status() AccountStatus {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st := AccountStatus{
+		Name:        a.Name,
+		HomeDir:     a.HomeDir,
+		Available:   !time.Now().Before(a.QuotaExceededUntil),
+		LastFailure: a.LastFailure,
+		UsageGroups: append([]AgyUsageGroup(nil), a.usageGroups...),
+	}
+	if a.RemainingFraction >= 0 {
+		f := math.Round(a.RemainingFraction*10000) / 10000
+		st.RemainingFraction = &f
+	}
+	if !a.QuotaExceededUntil.IsZero() && a.QuotaExceededUntil.After(time.Now()) {
+		t := a.QuotaExceededUntil
+		st.QuotaExceededUntil = &t
+	}
+	if !a.LastUsed.IsZero() {
+		t := a.LastUsed
+		st.LastUsed = &t
+	}
+	if !a.LastUsageCheck.IsZero() {
+		t := a.LastUsageCheck
+		st.LastUsageCheck = &t
+	}
+	return st
+}
+
+// AccountPool is the set of accounts discovered under the profiles directory.
+type AccountPool struct {
+	mu       sync.Mutex
+	root     string
+	accounts []*Account
+	cursor   int
+}
+
+func NewAccountPool(root string) *AccountPool { return &AccountPool{root: root} }
+
+// accountPool is the process-wide pool, populated by Discover() at startup.
+var accountPool = NewAccountPool(profilesRoot())
+
+// Discover scans the profiles directory. Existing accounts keep their runtime state;
+// new profile directories are added and vanished ones removed.
+func (p *AccountPool) Discover() (added, removed []string) {
+	if isPoolDisabled() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, a := range p.accounts {
+			removed = append(removed, a.Name)
+		}
+		p.accounts = nil
+		return nil, removed
+	}
+	found := map[string]string{}
+	if entries, err := os.ReadDir(p.root); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasPrefix(name, ".") || !profileNameRe.MatchString(name) {
+				continue
+			}
+			full := filepath.Join(p.root, name)
+			if fi, err := os.Stat(full); err != nil || !fi.IsDir() {
+				continue
+			}
+			found[name] = full
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	existing := map[string]*Account{}
+	for _, a := range p.accounts {
+		existing[a.Name] = a
+	}
+	next := make([]*Account, 0, len(found))
+	for name, full := range found {
+		if a, ok := existing[name]; ok && a.HomeDir == full {
+			next = append(next, a)
+			delete(existing, name)
+			continue
+		}
+		next = append(next, newAccount(name, full))
+		added = append(added, name)
+	}
+	for name := range existing {
+		removed = append(removed, name)
+	}
+	sort.Slice(next, func(i, j int) bool { return next[i].Name < next[j].Name })
+	sort.Strings(added)
+	sort.Strings(removed)
+	p.accounts = next
+	if len(next) > 0 {
+		p.cursor %= len(next)
+	} else {
+		p.cursor = 0
+	}
+	return added, removed
+}
+
+// Enabled is true when at least one profile exists; otherwise legacy mode applies.
+func (p *AccountPool) Enabled() bool { return p.Size() > 0 }
+
+func (p *AccountPool) Size() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.accounts)
+}
+
+func (p *AccountPool) List() []*Account {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]*Account(nil), p.accounts...)
+}
+
+func (p *AccountPool) Get(name string) *Account {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		if a.Name == name {
+			return a
+		}
+	}
+	return nil
+}
+
+// NextAvailable returns the next healthy account in round-robin order, skipping the
+// excluded names and any account cooling down after a quota error. nil if none.
+func (p *AccountPool) NextAvailable(exclude ...string) *Account {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := len(p.accounts)
+	for i := 0; i < n; i++ {
+		idx := (p.cursor + i) % n
+		a := p.accounts[idx]
+		skip := false
+		for _, ex := range exclude {
+			if a.Name == ex {
+				skip = true
+				break
+			}
+		}
+		if skip || !a.Available() {
+			continue
+		}
+		p.cursor = (idx + 1) % n
+		a.touch()
+		return a
+	}
+	return nil
+}
+
+// SoonestAvailable returns the account whose cooldown ends first (optimistic pick
+// when every account is exhausted, since the real quota may reset sooner than guessed).
+func (p *AccountPool) SoonestAvailable(exclude ...string) *Account {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var best *Account
+	var bestUntil time.Time
+	for _, a := range p.accounts {
+		skip := false
+		for _, ex := range exclude {
+			if a.Name == ex {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		a.mu.Lock()
+		until := a.QuotaExceededUntil
+		a.mu.Unlock()
+		if best == nil || until.Before(bestUntil) {
+			best, bestUntil = a, until
+		}
+	}
+	if best != nil {
+		best.touch()
+	}
+	return best
+}
+
+// FindByConversation returns the account whose brain store holds convID.
+func (p *AccountPool) FindByConversation(convID string) *Account {
+	for _, a := range p.List() {
+		if a.HasConversation(convID) {
+			return a
+		}
+	}
+	return nil
+}
+
+// BrainDirs lists every conversation store across all accounts.
+func (p *AccountPool) BrainDirs() []string {
+	var dirs []string
+	for _, a := range p.List() {
+		dirs = append(dirs, a.BrainDirs()...)
+	}
+	return dirs
+}
+
+// allBrainDirs is the legacy brain dirs plus those of every pool account.
+func allBrainDirs() []string {
+	extra := accountPool.BrainDirs()
+	if len(extra) == 0 {
+		return brainDirs
+	}
+	return append(append([]string(nil), brainDirs...), extra...)
+}
+
+// SelectForRequest picks the account for a new request. Conversations are bound to the
+// account that created them, so a session (or X-Conversation-Id) is only continued on
+// its own account while that account is healthy; otherwise the state/conv is dropped
+// and the caller falls back to a full prompt on a fresh anchor.
+func (p *AccountPool) SelectForRequest(state *SessionState, convID string) (*Account, *SessionState, string) {
+	var acct *Account
+	if state != nil {
+		if state.Account != "" {
+			if a := p.Get(state.Account); a != nil && a.Available() {
+				acct = a
+				a.touch()
+			}
+		}
+		if acct == nil {
+			state = nil
+		}
+	}
+	if acct == nil && convID != "" {
+		if owner := p.FindByConversation(convID); owner != nil && owner.Available() {
+			acct = owner
+			owner.touch()
+		}
+	}
+	if acct == nil {
+		acct = p.NextAvailable()
+	}
+	if acct == nil {
+		acct = p.SoonestAvailable()
+	}
+	if acct != nil && convID != "" && !acct.HasConversation(convID) {
+		convID = ""
+	}
+	return acct, state, convID
+}
+
+// Failover parks cur after a quota/auth failure and returns the next healthy account
+// that has not been tried yet for this request (nil if none left).
+func (p *AccountPool) Failover(cur *Account, tried map[string]bool, kind string, cooldown time.Duration, detail string) *Account {
+	cur.MarkQuotaExceeded(cooldown, kind+": "+detail)
+	tried[cur.Name] = true
+	exclude := make([]string, 0, len(tried))
+	for n := range tried {
+		exclude = append(exclude, n)
+	}
+	next := p.NextAvailable(exclude...)
+	if next != nil {
+		log.Printf("[Accounts] %s hit %s (cooldown %s): failing over to %s", cur.Name, kind, cooldown.Round(time.Second), next.Name)
+	} else {
+		log.Printf("[Accounts] %s hit %s (cooldown %s): no healthy account left", cur.Name, kind, cooldown.Round(time.Second))
+	}
+	return next
+}
+
+// RefreshUsage polls /usage for every account whose data is older than maxAge.
+func (p *AccountPool) RefreshUsage(ctx context.Context, maxAge time.Duration) {
+	var wg sync.WaitGroup
+	for _, a := range p.List() {
+		a.mu.Lock()
+		fresh := !a.LastUsageCheck.IsZero() && time.Since(a.LastUsageCheck) < maxAge
+		a.mu.Unlock()
+		if fresh {
+			continue
+		}
+		wg.Add(1)
+		go func(a *Account) {
+			defer wg.Done()
+			c, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			if err := a.RefreshUsage(c); err != nil {
+				log.Printf("[Accounts] usage refresh failed for %s: %v", a.Name, err)
+			}
+		}(a)
+	}
+	wg.Wait()
+}
+
+func (p *AccountPool) Statuses() []AccountStatus {
+	list := p.List()
+	out := make([]AccountStatus, 0, len(list))
+	for _, a := range list {
+		out = append(out, a.Status())
+	}
+	return out
+}
+
+// startAccountPool discovers profiles and keeps discovery and usage fresh in the background.
+func startAccountPool(ctx context.Context) {
+	if isPoolDisabled() {
+		log.Printf("[Accounts] multi-account pool explicitly disabled (ANYGRAVITY_DISABLE_POOL / --disable-pool); running in single-account legacy mode")
+		return
+	}
+	logDiscovery := func(added, removed []string) {
+		if len(added) > 0 {
+			log.Printf("[Accounts] discovered profile(s): %s", strings.Join(added, ", "))
+		}
+		if len(removed) > 0 {
+			log.Printf("[Accounts] profile(s) removed: %s", strings.Join(removed, ", "))
+		}
+	}
+	added, removed := accountPool.Discover()
+	logDiscovery(added, removed)
+	if accountPool.Enabled() {
+		log.Printf("[Accounts] multi-account pool enabled with %d profile(s) in %s", accountPool.Size(), accountPool.root)
+		log.Printf("[Accounts] ADVISORY: Multi-account pooling is active. Use at your own risk. Chaining free promotional trials or circumventing provider quotas violates Google Terms of Service and may result in account or payment suspension. Intended only for legitimate multi-subscription workflows. To disable: set ANYGRAVITY_DISABLE_POOL=1 or pass --disable-pool.")
+	} else {
+		log.Printf("[Accounts] no profiles in %s: legacy single-account mode (run `anygravity auth <name>` to add one)", accountPool.root)
+	}
+	go func() {
+		discover := time.NewTicker(60 * time.Second)
+		usage := time.NewTicker(5 * time.Minute)
+		defer discover.Stop()
+		defer usage.Stop()
+		if accountPool.Enabled() {
+			accountPool.RefreshUsage(ctx, 0)
+		}
+		for {
+			select {
+			case <-discover.C:
+				logDiscovery(accountPool.Discover())
+			case <-usage.C:
+				accountPool.RefreshUsage(ctx, 4*time.Minute)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
+// --- account-level failure detection (quota / auth) ---
+
+var (
+	quotaErrRe  = regexp.MustCompile(`(?i)quota|rate[ _-]?limit|resource[_ ]exhausted|too many requests|usage limit|limit (?:has been )?(?:reached|exceeded)|exceeded (?:your|the) [^.\n]{0,40}(?:limit|quota)|\b429\b|out of (?:credits|usage)`)
+	authErrRe   = regexp.MustCompile(`(?i)not (?:logged|signed) in|please (?:log|sign) ?in|unauthenticated|authentication (?:required|failed)|invalid_grant|credentials? (?:have )?expired|login required`)
+	retryHintRe = regexp.MustCompile(`(?i)(?:retry|try again|resets?)\w*\s+(?:in|after)\s+((?:\d+\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*(?:and\s+)?)+)`)
+	retryPartRe = regexp.MustCompile(`(?i)(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b`)
+)
+
+func quotaCooldown() time.Duration {
+	return envDuration("ANYGRAVITY_QUOTA_COOLDOWN", 30*time.Minute)
+}
+
+// parseRetryHint extracts "retry in 1h 30m" style hints from an error message.
+func parseRetryHint(text string) time.Duration {
+	m := retryHintRe.FindStringSubmatch(text)
+	if m == nil {
+		return 0
+	}
+	var total time.Duration
+	for _, part := range retryPartRe.FindAllStringSubmatch(m[1], -1) {
+		n, _ := strconv.Atoi(part[1])
+		switch strings.ToLower(part[2][:1]) {
+		case "h":
+			total += time.Duration(n) * time.Hour
+		case "m":
+			total += time.Duration(n) * time.Minute
+		case "s":
+			total += time.Duration(n) * time.Second
+		}
+	}
+	return total
+}
+
+// classifyAccountFailure reports whether an agy failure text means the account itself is
+// unusable right now ("quota" or "auth"), with the cooldown to apply.
+func classifyAccountFailure(text string) (kind string, cooldown time.Duration) {
+	if text == "" {
+		return "", 0
+	}
+	switch {
+	case quotaErrRe.MatchString(text):
+		kind, cooldown = "quota", quotaCooldown()
+		if hint := parseRetryHint(text); hint > 0 {
+			if hint < time.Minute {
+				hint = time.Minute
+			}
+			if hint > 7*24*time.Hour {
+				hint = 7 * 24 * time.Hour
+			}
+			cooldown = hint
+		}
+	case authErrRe.MatchString(text):
+		kind, cooldown = "auth", 10*time.Minute
+	}
+	return kind, cooldown
+}
+
+// accountFailure inspects a finished stream for a quota/auth failure. Only runs that
+// produced no assistant text qualify, so a normal answer that merely mentions "quota"
+// never triggers a failover.
+func (o agyStreamOutcome) accountFailure() (kind string, cooldown time.Duration, detail string) {
+	if o.SawText {
+		return "", 0, ""
+	}
+	var sb strings.Builder
+	sb.WriteString(o.Stderr)
+	if o.WaitErr != nil {
+		sb.WriteString("\n" + o.WaitErr.Error())
+	}
+	if o.ResultReceived && !strings.EqualFold(o.ResultStatus, "SUCCESS") {
+		sb.WriteString("\n" + o.ResultStatus + " " + o.ResultResponse)
+	}
+	text := sb.String()
+	kind, cooldown = classifyAccountFailure(text)
+	return kind, cooldown, strings.TrimSpace(text)
+}
+
+// nonStreamAccountFailure is accountFailure for the non-streaming path, where agy's
+// `--output-format json` result and exit status are only known once the process ends.
+func nonStreamAccountFailure(waitErr error, stdout []byte, stderr string) (kind string, cooldown time.Duration, detail string) {
+	var sb strings.Builder
+	sb.WriteString(stderr)
+	if waitErr != nil {
+		sb.WriteString("\n" + waitErr.Error())
+		// Substantial stdout is a real answer; only short stdout can be an error body.
+		if len(stdout) < 4096 {
+			sb.Write(append([]byte("\n"), stdout...))
+		}
+	} else {
+		var res struct {
+			Status   string `json:"status"`
+			Response string `json:"response"`
+		}
+		if json.Unmarshal(stdout, &res) != nil || res.Status == "" || strings.EqualFold(res.Status, "SUCCESS") {
+			return "", 0, ""
+		}
+		sb.WriteString("\n" + res.Status + " " + res.Response)
+	}
+	text := sb.String()
+	kind, cooldown = classifyAccountFailure(text)
+	return kind, cooldown, strings.TrimSpace(text)
+}
+
+// --- per-request account plumbing ---
+
+type accountCtxKey struct{}
+
+// withAccount carries the selected account to the execution engines through the
+// request context, keeping the handler signatures stable.
+func withAccount(ctx context.Context, a *Account) context.Context {
+	if a == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, accountCtxKey{}, a)
+}
+
+func accountFromContext(ctx context.Context) *Account {
+	a, _ := ctx.Value(accountCtxKey{}).(*Account)
+	return a
+}
+
+// selectAccountForRequest wires pool routing into a request: it returns the (possibly
+// reset) session state and conversation ID plus a request carrying the chosen account.
+// In legacy mode (no profiles) everything is returned untouched.
+func selectAccountForRequest(r *http.Request, state *SessionState, convID string) (*http.Request, *SessionState, string) {
+	if !accountPool.Enabled() {
+		return r, state, convID
+	}
+	acct, state, convID := accountPool.SelectForRequest(state, convID)
+	if acct == nil {
+		return r, state, convID
+	}
+	return r.WithContext(withAccount(r.Context(), acct)), state, convID
+}
+
+func accountName(a *Account) string {
+	if a == nil {
+		return ""
+	}
+	return a.Name
+}
+
+// maxExecAttempts is the attempt budget of the retry loops: the legacy 2 (one plain
+// retry) plus one extra attempt per additional pool account for quota failover.
+func maxExecAttempts(acct *Account) int {
+	if acct == nil {
+		return 2
+	}
+	return 2 + accountPool.Size()
+}
+
+// --- /v1/accounts and pool-aware /v1/usage ---
+
+type usageWindow struct {
+	Label       string  `json:"label"`
+	UsedPercent float64 `json:"used_percent"`
+	ResetsAt    string  `json:"resets_at"`
+	Scope       string  `json:"scope"`
+	Account     string  `json:"account,omitempty"`
+}
+
+func handleAccounts(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if accountPool.Enabled() {
+		maxAge := 45 * time.Second
+		if r.URL.Query().Get("refresh") != "" {
+			maxAge = 0
+		}
+		accountPool.RefreshUsage(r.Context(), maxAge)
+	}
+	mode := "legacy"
+	if accountPool.Enabled() {
+		mode = "pool"
+	}
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"mode":         mode,
+		"profiles_dir": accountPool.root,
+		"accounts":     accountPool.Statuses(),
+	})
+}
+
+func handlePoolUsage(w http.ResponseWriter, r *http.Request) {
+	accountPool.RefreshUsage(r.Context(), 45*time.Second)
+	var windows []usageWindow
+	statuses := accountPool.Statuses()
+	for _, st := range statuses {
+		for _, group := range st.UsageGroups {
+			for _, b := range group.Buckets {
+				used := (1.0 - b.RemainingFraction) * 100.0
+				if used < 0 {
+					used = 0
+				}
+				label := st.Name + ": " + group.Name
+				if b.Window == "5h" {
+					label += " (5h)"
+				} else if b.Window == "weekly" {
+					label += " (Weekly)"
+				}
+				windows = append(windows, usageWindow{
+					Label:       label,
+					UsedPercent: math.Round(used*100) / 100,
+					ResetsAt:    b.ResetTime,
+					Scope:       "account",
+					Account:     st.Name,
+				})
+			}
+		}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"provider": "anygravity",
+		"mode":     "pool",
+		"windows":  windows,
+		"accounts": statuses,
+	})
+}
+
+// --- `anygravity auth <name>` ---
+
+// runAuthCommand creates the profile and runs agy interactively under it so the user
+// can sign in with Google once. Returns the process exit code.
+func runAuthCommand(args []string) int {
+	if len(args) != 1 || args[0] == "-h" || args[0] == "--help" {
+		fmt.Fprintln(os.Stderr, "usage: anygravity auth <account_name>   (alias: login)")
+		fmt.Fprintf(os.Stderr, "profiles are stored in %s\n", profilesRoot())
+		return 2
+	}
+	name := args[0]
+	if !profileNameRe.MatchString(name) {
+		fmt.Fprintf(os.Stderr, "invalid account name %q: use letters, digits, '.', '_' or '-' (max 64, must start with a letter or digit)\n", name)
+		return 2
+	}
+	home := filepath.Join(profilesRoot(), name)
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "cannot create profile %s: %v\n", home, err)
+		return 1
+	}
+	// agy runs headless later in workspaceDir; authenticating from the same directory
+	// lets the profile record any workspace trust it asks for.
+	initWorkspace()
+	fmt.Printf("Profile: %s\nHOME for agy: %s\nSign in with Google in the browser, then exit agy (/exit or Ctrl+D).\n\n", name, home)
+
+	cmd := exec.Command(agyBin)
+	cmd.Dir = workspaceDir
+	cmd.Env = agyEnvFor(newAccount(name, home))
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	// Ctrl+C belongs to the interactive agy session, not to this wrapper.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt)
+	go func() {
+		for range sigCh {
+		}
+	}()
+	defer signal.Stop(sigCh)
+	if err := cmd.Run(); err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return ee.ExitCode()
+		}
+		fmt.Fprintf(os.Stderr, "failed to run %s: %v\n", agyBin, err)
+		return 1
+	}
+	fmt.Printf("\nProfile %q ready. Anygravity picks it up automatically (no restart needed).\n", name)
+	return 0
+}
+
+// runAccountsCommand lists the profiles found on disk.
+func runAccountsCommand() int {
+	if isPoolDisabled() {
+		fmt.Printf("multi-account pool is explicitly disabled (ANYGRAVITY_DISABLE_POOL / --disable-pool); running in legacy single-account mode\n")
+		return 0
+	}
+	pool := NewAccountPool(profilesRoot())
+	pool.Discover()
+	if !pool.Enabled() {
+		fmt.Printf("no profiles in %s (legacy single-account mode)\n", pool.root)
+		return 0
+	}
+	for _, a := range pool.List() {
+		fmt.Printf("%s\t%s\n", a.Name, a.HomeDir)
+	}
+	return 0
+}
+
+// -----------------------------------------------------------------------------
 // Session Tracking & Delta State Engine
 // -----------------------------------------------------------------------------
 
@@ -1064,6 +1881,9 @@ type SessionState struct {
 	HistoryHashes []string  `json:"history_hashes"`
 	ToolsHash     string    `json:"tools_hash"`
 	TotalTurns    int       `json:"total_turns"`
+	// Account is the pool account that owns ConvID (conversations are per-account).
+	// Empty for sessions created in legacy single-account mode.
+	Account string `json:"account,omitempty"`
 }
 
 type SessionManager struct {
@@ -1198,7 +2018,7 @@ func (sm *SessionManager) Update(key string, state *SessionState) {
 			if inUse {
 				return
 			}
-			for _, bDir := range brainDirs {
+			for _, bDir := range allBrainDirs() {
 				p := filepath.Join(bDir, oldCID)
 				if _, err := os.Stat(p); err == nil {
 					_ = os.RemoveAll(p)
@@ -1366,6 +2186,10 @@ func parseAGYModels(output string) []ModelItem {
 
 func (r *ModelRegistry) Refresh(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, agyBin, "models")
+	if accts := accountPool.List(); len(accts) > 0 {
+		// The model catalog is account-independent; query it through the first profile.
+		cmd.Env = agyEnvFor(accts[0])
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("query agy models: %w: %s", err, strings.TrimSpace(string(output)))
@@ -2777,7 +3601,7 @@ func extractReasoningFromTranscript(convID string) string {
 		return ""
 	}
 	var transcriptPath string
-	for _, dir := range brainDirs {
+	for _, dir := range allBrainDirs() {
 		p := filepath.Join(dir, convID, ".system_generated/logs/transcript.jsonl")
 		if _, err := os.Stat(p); err == nil {
 			transcriptPath = p
@@ -2983,6 +3807,11 @@ func handleUsage(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	if accountPool.Enabled() {
+		handlePoolUsage(w, r)
 		return
 	}
 
@@ -3350,6 +4179,8 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if !isAux && sessionKey != "" {
 		activeState = globalSessions.Get(sessionKey)
 	}
+	// Multi-account routing: pick the account (conversations are per-account).
+	r, activeState, convID = selectAccountForRequest(r, activeState, convID)
 
 	var finalPrompt string
 	var fallbackFullPrompt string
@@ -3633,7 +4464,10 @@ func handleStreamingCompletion(
 		IsBufferingTool: filter.Buffering,
 	}
 
-	for attempt := 1; attempt <= 2; attempt++ {
+	acct := accountFromContext(r.Context())
+	tried := map[string]bool{}
+	retried := false
+	for attempt := 1; attempt <= maxExecAttempts(acct); attempt++ {
 		if attempt > 1 {
 			if ctx.Err() != nil || r.Context().Err() != nil {
 				log.Printf("[Proxy] Not retrying %s: request context finished (%v)", completionID, ctx.Err())
@@ -3657,7 +4491,7 @@ func handleStreamingCompletion(
 		streamedText.Reset()
 		filter.Reset()
 
-		outcome = runAgyStream(ctx, args, finalPrompt+"\n", hooks)
+		outcome = runAgyStreamFor(ctx, acct, args, finalPrompt+"\n", hooks)
 		if outcome.ConvID != "" {
 			activeConvID = outcome.ConvID
 		}
@@ -3665,6 +4499,22 @@ func handleStreamingCompletion(
 			log.Printf("[Proxy] Command start error: %v", outcome.StartErr)
 			emitErrorSSE(outcome.failureMessage())
 			return
+		}
+		// Account-level failure (quota/auth): park this account and fail over to the next
+		// healthy one with a full prompt on a fresh anchor (conversation IDs are
+		// per-account, so --conversation is never replayed across accounts).
+		if acct != nil && streamedText.Len() == 0 {
+			if kind, cooldown, detail := outcome.accountFailure(); kind != "" {
+				if next := accountPool.Failover(acct, tried, kind, cooldown, detail); next != nil {
+					acct = next
+					args = removeArgWithValue(args, "--conversation")
+					finalPrompt = fallbackFullPrompt
+					isDelta = false
+					activeConvID = ""
+					continue
+				}
+				break // no healthy account left; retrying the same account is pointless
+			}
 		}
 		if outcome.ResultReceived && accumulatedText.Len() == 0 && outcome.ResultResponse != "" {
 			accumulatedText.WriteString(outcome.ResultResponse)
@@ -3674,9 +4524,10 @@ func handleStreamingCompletion(
 			streamedText.WriteString(rest)
 			emitTextChunk(rest)
 		}
-		if outcome.ResultReceived || accumulatedText.Len() > 0 || !outcome.retryable() {
+		if outcome.ResultReceived || accumulatedText.Len() > 0 || !outcome.retryable() || retried {
 			break
 		}
+		retried = true
 		log.Printf("[Proxy] agy attempt %d failed (err=%v, stderr=%s)", attempt, outcome.WaitErr, outcome.Stderr)
 		if strings.Contains(outcome.Stderr, "--effort is not supported") {
 			args = removeArgWithValue(args, "--effort")
@@ -3924,11 +4775,12 @@ func handleStreamingCompletion(
 			HistoryHashes: currentHashes,
 			ToolsHash:     toolsHash,
 			TotalTurns:    turns,
+			Account:       accountName(acct),
 		})
 	} else if isAux && activeConvID != "" {
 		go func(cid string) {
 			time.Sleep(5 * time.Second)
-			for _, bDir := range brainDirs {
+			for _, bDir := range allBrainDirs() {
 				p := filepath.Join(bDir, cid)
 				if _, err := os.Stat(p); err == nil {
 					_ = os.RemoveAll(p)
@@ -3968,7 +4820,12 @@ func handleNonStreamingCompletion(
 	var stdoutBuf, stderrBuf bytes.Buffer
 	var waitErr error
 
-	for attempt := 1; attempt <= 2; attempt++ {
+	acct := accountFromContext(r.Context())
+	tried := map[string]bool{}
+	retried := false
+	lastFailKind := ""
+	fallbackConvID := initialConvID
+	for attempt := 1; attempt <= maxExecAttempts(acct); attempt++ {
 		stdoutBuf.Reset()
 		stderrBuf.Reset()
 
@@ -4000,7 +4857,7 @@ func handleNonStreamingCompletion(
 		cmd := exec.CommandContext(ctx, agyBin, args...)
 		cmd.Dir = workspaceDir
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Env = append(os.Environ(), "PATH="+filepath.Join(os.Getenv("HOME"), ".local/bin")+":"+os.Getenv("PATH"))
+		cmd.Env = agyEnvFor(acct)
 		cmd.Stdin = strings.NewReader(finalPrompt)
 		cmd.Stdout = &stdoutBuf
 		cmd.Stderr = &stderrBuf
@@ -4027,11 +4884,29 @@ func handleNonStreamingCompletion(
 		processExited.Store(true)
 		close(doneProcess)
 
+		if acct != nil {
+			if kind, cooldown, detail := nonStreamAccountFailure(waitErr, stdoutBuf.Bytes(), stderrBuf.String()); kind != "" {
+				if next := accountPool.Failover(acct, tried, kind, cooldown, detail); next != nil {
+					acct = next
+					args = removeArgWithValue(args, "--conversation")
+					finalPrompt = fallbackFullPrompt
+					isDelta = false
+					fallbackConvID = ""
+					continue
+				}
+				lastFailKind = kind
+				break // no healthy account left; retrying the same account is pointless
+			}
+		}
 		if waitErr == nil {
 			break
 		}
 
 		log.Printf("[Proxy] Non-stream attempt %d failed (err=%v, stderr=%s)", attempt, waitErr, stderrBuf.String())
+		if retried {
+			break
+		}
+		retried = true
 		if strings.Contains(stderrBuf.String(), "--effort is not supported") {
 			var filteredArgs []string
 			for idx := 0; idx < len(args); idx++ {
@@ -4046,7 +4921,11 @@ func handleNonStreamingCompletion(
 	}
 
 	if waitErr != nil {
-		http.Error(w, fmt.Sprintf("AGY Error: %v: %s", waitErr, stderrBuf.String()), http.StatusInternalServerError)
+		status := http.StatusInternalServerError
+		if lastFailKind == "quota" {
+			status = http.StatusTooManyRequests
+		}
+		http.Error(w, fmt.Sprintf("AGY Error: %v: %s", waitErr, stderrBuf.String()), status)
 		return
 	}
 
@@ -4071,7 +4950,7 @@ func handleNonStreamingCompletion(
 
 	activeConvID := agyRes.ConversationID
 	if activeConvID == "" {
-		activeConvID = initialConvID
+		activeConvID = fallbackConvID
 	}
 
 	cleanText, toolCalls := parseToolCalls(respText)
@@ -4182,11 +5061,12 @@ func handleNonStreamingCompletion(
 			HistoryHashes: currentHashes,
 			ToolsHash:     toolsHash,
 			TotalTurns:    turns,
+			Account:       accountName(acct),
 		})
 	} else if isAux && activeConvID != "" {
 		go func(cid string) {
 			time.Sleep(5 * time.Second)
-			for _, bDir := range brainDirs {
+			for _, bDir := range allBrainDirs() {
 				p := filepath.Join(bDir, cid)
 				if _, err := os.Stat(p); err == nil {
 					_ = os.RemoveAll(p)
@@ -4267,6 +5147,8 @@ func handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 
 	sessionKey, isAux := extractSessionKey(messages, tools, r.Header)
 	activeState := globalSessions.Get(sessionKey)
+	// Multi-account routing: pick the account (conversations are per-account).
+	r, activeState, _ = selectAccountForRequest(r, activeState, "")
 
 	toolsPrompt := formatToolsPrompt(tools)
 	fallbackFullPrompt := formatConversation(messages, toolsPrompt)
@@ -4543,7 +5425,10 @@ func handleStreamingAnthropicMessages(
 		IsBufferingTool: filter.Buffering,
 	}
 
-	for attempt := 1; attempt <= 2; attempt++ {
+	acct := accountFromContext(r.Context())
+	tried := map[string]bool{}
+	retried := false
+	for attempt := 1; attempt <= maxExecAttempts(acct); attempt++ {
 		if attempt > 1 {
 			if ctx.Err() != nil {
 				log.Printf("[Anthropic-Proxy] Not retrying %s: request context finished (%v)", completionID, ctx.Err())
@@ -4567,7 +5452,7 @@ func handleStreamingAnthropicMessages(
 		streamedText.Reset()
 		filter.Reset()
 
-		outcome = runAgyStream(ctx, args, finalPrompt+"\n", hooks)
+		outcome = runAgyStreamFor(ctx, acct, args, finalPrompt+"\n", hooks)
 		if outcome.ConvID != "" {
 			activeConvID = outcome.ConvID
 		}
@@ -4575,6 +5460,22 @@ func handleStreamingAnthropicMessages(
 			log.Printf("[Anthropic-Proxy] Command start error: %v", outcome.StartErr)
 			emitErrorSSE(outcome.failureMessage())
 			return
+		}
+		// Account-level failure (quota/auth): park this account and fail over to the next
+		// healthy one with a full prompt on a fresh anchor (conversation IDs are
+		// per-account, so --conversation is never replayed across accounts).
+		if acct != nil && streamedText.Len() == 0 {
+			if kind, cooldown, detail := outcome.accountFailure(); kind != "" {
+				if next := accountPool.Failover(acct, tried, kind, cooldown, detail); next != nil {
+					acct = next
+					args = removeArgWithValue(args, "--conversation")
+					finalPrompt = fallbackFullPrompt
+					isDelta = false
+					activeConvID = ""
+					continue
+				}
+				break // no healthy account left; retrying the same account is pointless
+			}
 		}
 		if outcome.ResultReceived && accumulatedText.Len() == 0 && outcome.ResultResponse != "" {
 			accumulatedText.WriteString(outcome.ResultResponse)
@@ -4584,9 +5485,10 @@ func handleStreamingAnthropicMessages(
 			streamedText.WriteString(rest)
 			emitTextDelta(rest)
 		}
-		if outcome.ResultReceived || accumulatedText.Len() > 0 || !outcome.retryable() {
+		if outcome.ResultReceived || accumulatedText.Len() > 0 || !outcome.retryable() || retried {
 			break
 		}
+		retried = true
 		log.Printf("[Anthropic-Proxy] agy attempt %d failed (err=%v, stderr=%s)", attempt, outcome.WaitErr, outcome.Stderr)
 		if strings.Contains(outcome.Stderr, "--effort is not supported") {
 			args = removeArgWithValue(args, "--effort")
@@ -4743,6 +5645,7 @@ func handleStreamingAnthropicMessages(
 			ToolsHash:     toolsHash,
 			MessageCount:  len(currentHashes),
 			HistoryHashes: currentHashes,
+			Account:       accountName(acct),
 		})
 	}
 }
@@ -4774,7 +5677,12 @@ func handleNonStreamingAnthropicMessages(
 	var stdoutBuf, stderrBuf bytes.Buffer
 	var waitErr error
 
-	for attempt := 1; attempt <= 2; attempt++ {
+	acct := accountFromContext(r.Context())
+	tried := map[string]bool{}
+	retried := false
+	lastFailKind := ""
+	fallbackConvID := initialConvID
+	for attempt := 1; attempt <= maxExecAttempts(acct); attempt++ {
 		stdoutBuf.Reset()
 		stderrBuf.Reset()
 
@@ -4804,7 +5712,7 @@ func handleNonStreamingAnthropicMessages(
 		cmd := exec.CommandContext(ctx, agyBin, args...)
 		cmd.Dir = workspaceDir
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Env = append(os.Environ(), "PATH="+filepath.Join(os.Getenv("HOME"), ".local/bin")+":"+os.Getenv("PATH"))
+		cmd.Env = agyEnvFor(acct)
 		cmd.Stdin = strings.NewReader(finalPrompt)
 		cmd.Stdout = &stdoutBuf
 		cmd.Stderr = &stderrBuf
@@ -4831,11 +5739,29 @@ func handleNonStreamingAnthropicMessages(
 		processExited.Store(true)
 		close(doneProcess)
 
+		if acct != nil {
+			if kind, cooldown, detail := nonStreamAccountFailure(waitErr, stdoutBuf.Bytes(), stderrBuf.String()); kind != "" {
+				if next := accountPool.Failover(acct, tried, kind, cooldown, detail); next != nil {
+					acct = next
+					args = removeArgWithValue(args, "--conversation")
+					finalPrompt = fallbackFullPrompt
+					isDelta = false
+					fallbackConvID = ""
+					continue
+				}
+				lastFailKind = kind
+				break // no healthy account left; retrying the same account is pointless
+			}
+		}
 		if waitErr == nil {
 			break
 		}
 
 		log.Printf("[Anthropic-Proxy] Non-stream attempt %d failed (err=%v, stderr=%s)", attempt, waitErr, stderrBuf.String())
+		if retried {
+			break
+		}
+		retried = true
 		if strings.Contains(stderrBuf.String(), "--effort is not supported") {
 			var filteredArgs []string
 			for idx := 0; idx < len(args); idx++ {
@@ -4850,12 +5776,16 @@ func handleNonStreamingAnthropicMessages(
 	}
 
 	if waitErr != nil && stdoutBuf.Len() == 0 {
+		status, errType := http.StatusInternalServerError, "api_error"
+		if lastFailKind == "quota" {
+			status, errType = http.StatusTooManyRequests, "rate_limit_error"
+		}
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"type": "error",
 			"error": map[string]string{
-				"type":    "api_error",
+				"type":    errType,
 				"message": fmt.Sprintf("AGY Error: %v: %s", waitErr, stderrBuf.String()),
 			},
 		})
@@ -4882,7 +5812,7 @@ func handleNonStreamingAnthropicMessages(
 
 	activeConvID := agyRes.ConversationID
 	if activeConvID == "" {
-		activeConvID = initialConvID
+		activeConvID = fallbackConvID
 	}
 
 	cleanText, toolCalls := parseToolCalls(respText)
@@ -4958,6 +5888,7 @@ func handleNonStreamingAnthropicMessages(
 			HistoryHashes: currentHashes,
 			ToolsHash:     toolsHash,
 			TotalTurns:    turns,
+			Account:       accountName(acct),
 		})
 	}
 }
@@ -5047,9 +5978,22 @@ func main() {
 	var portFlag string
 	var showVersion bool
 
+	// Subcommands: `anygravity auth|login <account>` signs a Google account into its own
+	// isolated profile; `anygravity accounts` lists the profiles.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "auth", "login":
+			os.Exit(runAuthCommand(os.Args[2:]))
+		case "accounts":
+			os.Exit(runAccountsCommand())
+		}
+	}
+
 	flag.Var(&hostFlags, "host", "Bind host/IP/interface/keyword (e.g. 127.0.0.1, 0.0.0.0, lan, tailscale, tailscale0, or comma-separated list)")
 	flag.Var(&hostFlags, "bind", "Alias for -host")
 	flag.StringVar(&portFlag, "port", "", "Default listen port (overrides PORT env var)")
+	flag.BoolVar(&flagDisablePool, "disable-pool", false, "Disable multi-account pool and force legacy single-account mode (or set ANYGRAVITY_DISABLE_POOL=1)")
+	flag.BoolVar(&flagDisablePool, "no-pool", false, "Alias for -disable-pool")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.Parse()
 
@@ -5099,6 +6043,7 @@ func main() {
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 	defer sessionCancel()
 	initSessionManager(sessionCtx)
+	startAccountPool(sessionCtx)
 
 	refreshCtx, refreshCancel := context.WithTimeout(sessionCtx, 15*time.Second)
 	refreshModelRegistry(refreshCtx)
@@ -5126,6 +6071,8 @@ func main() {
 	mux.HandleFunc("GET /v1/models/", handleModelInfo)
 	mux.HandleFunc("GET /v1/usage", handleUsage)
 	mux.HandleFunc("GET /usage", handleUsage)
+	mux.HandleFunc("GET /v1/accounts", handleAccounts)
+	mux.HandleFunc("GET /accounts", handleAccounts)
 	mux.HandleFunc("POST /v1/chat/completions", handleChatCompletions)
 	mux.HandleFunc("POST /v1/messages", handleAnthropicMessages)
 	mux.HandleFunc("POST /messages", handleAnthropicMessages)
