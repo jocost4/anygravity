@@ -5,8 +5,20 @@
 
 # Anygravity
 
+[![Status](https://img.shields.io/badge/Status-Discontinued-red.svg?style=flat)]()
 [![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat)](LICENSE)
+
+> [!CAUTION]
+> **Project Discontinued — Account Ban Risk**
+>
+> This proxy has been **discontinued** and is no longer maintained or recommended for use.
+>
+> Google updated its Terms of Service enforcement for **Google Antigravity**, explicitly prohibiting proxying or wrapping Antigravity (`agy`) / OAuth credentials through third-party bridges, automated loops, or external agent harnesses (such as Hermes, OpenCode, OpenClaw, etc.). Using this bridge puts your Google / Antigravity account at **high risk of suspension or permanent ban**.
+>
+> **Recommended alternatives:**
+> - Use Google Antigravity directly through the official app/IDE with interactive Google sign-in.
+> - For external agents and custom harnesses, use an official **Google AI Studio API key** or **Gemini Enterprise** account.
 
 A lightweight, high-performance bridge written in pure Go (zero external dependencies, zero CGO) that exposes the Google Antigravity CLI (`agy`) as an OpenAI-compatible and Anthropic-compatible API. It allows any coding agent or LLM client (Hermes, Claude Code, Cursor, OpenCode, Aider, etc.) to use your Google Antigravity subscription for inference, tool calling, and multi-agent workflows.
 

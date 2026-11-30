@@ -5,8 +5,20 @@
 
 # Anygravity
 
+[![Status](https://img.shields.io/badge/Status-Descontinuado-red.svg?style=flat)]()
 [![Versão Go](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go&logoColor=white)](https://go.dev/)
 [![Licença: MIT](https://img.shields.io/badge/Licen%C3%A7a-MIT-blue.svg?style=flat)](LICENSE)
+
+> [!CAUTION]
+> **Projeto Descontinuado — Risco de Banimento no Google**
+>
+> Este proxy foi **descontinuado** e não deve mais ser utilizado.
+>
+> O Google atualizou e endureceu a aplicação dos Termos de Serviço do **Google Antigravity**, proibindo explicitamente o uso de bridges/proxies de terceiros, encapsulamento do Antigravity (`agy`) em outros harnesses de agentes (como Hermes, OpenCode, OpenClaw, etc.), loops automatizados e reutilização de credenciais/tokens. Continuar usando este proxy coloca sua conta Google / Antigravity sob **alto risco de suspensão ou banimento**.
+>
+> **Alternativas seguras:**
+> - Usar o Google Antigravity diretamente pelo app/IDE oficial com login interativo do Google.
+> - Para agentes externos e harnesses customizados, utilizar uma **API key oficial do Google AI Studio** ou conta **Gemini Enterprise**.
 
 Uma ponte leve e de alta performance escrita em Go puro (zero dependências externas, zero CGO) que expõe o CLI oficial Google Antigravity (`agy`) como uma API compatível com OpenAI e Anthropic. Permite que qualquer agente de código ou cliente LLM (Hermes, Claude Code, Cursor, OpenCode, Aider, etc.) utilize sua assinatura do Google Antigravity para inferência, chamadas de ferramentas (*tool calling*) e fluxos multiagente.
 
